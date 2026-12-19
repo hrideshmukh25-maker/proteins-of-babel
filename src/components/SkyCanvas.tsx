@@ -46,7 +46,9 @@ interface SkyCanvasProps {
   onSelectMarkedRoom: (room: MarkedRoom) => void;
 }
 
-/** Pre-rendered soft glow sprite for fast 60fps depth-blurred star dots */
+const FIB_PALETTE_STEPS = 64;
+const GOLDEN_ANGLE = 2.399963229728653; // ~137.508° in radians
+
 function createGlowSprite(r: number, g: number, b: number, size = 32): HTMLCanvasElement {
   const c = document.createElement('canvas');
   c.width = size;
@@ -56,12 +58,23 @@ function createGlowSprite(r: number, g: number, b: number, size = 32): HTMLCanva
   const half = size / 2;
   const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
   grad.addColorStop(0, `rgba(${r},${g},${b},1)`);
-  grad.addColorStop(0.28, `rgba(${r},${g},${b},0.65)`);
-  grad.addColorStop(0.65, `rgba(${r},${g},${b},0.14)`);
+  grad.addColorStop(0.26, `rgba(${r},${g},${b},0.68)`);
+  grad.addColorStop(0.62, `rgba(${r},${g},${b},0.16)`);
   grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
   return c;
+}
+
+/** Deterministic organic jitter using golden angle so stars look spread naturally */
+function organicOffset(seed: number): { dx: number; dy: number } {
+  const angle = seed * GOLDEN_ANGLE;
+  const radius = 0.28 + 0.2 * ((Math.sin(seed * 12.9898) * 43758.5453) % 1);
+  const absR = Math.abs(radius) % 0.44;
+  return {
+    dx: Math.cos(angle) * absR,
+    dy: Math.sin(angle) * absR,
+  };
 }
 
 export const SkyCanvas: React.FC<SkyCanvasProps> = ({
@@ -83,7 +96,16 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const spritesRef = useRef<HTMLCanvasElement[]>([]);
+  const whiteSpriteRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 960, height: 640 });
+
+  const cameraRef = useRef(camera);
+  cameraRef.current = camera;
+
+  const pinchRef = useRef<{ active: boolean; lastDist: number }>({
+    active: false,
+    lastDist: 0,
+  });
 
   const dragRef = useRef<{
     active: boolean;
@@ -93,7 +115,6 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     lastX: number;
     lastY: number;
     stroke: Point2D[];
-    straightStart: Point2D | null;
   }>({
     active: false,
     moved: false,
@@ -102,22 +123,22 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     lastX: 0,
     lastY: 0,
     stroke: [],
-    straightStart: null,
   });
 
   const [previewStroke, setPreviewStroke] = useState<Point2D[]>([]);
   const [straightStart, setStraightStart] = useState<Point2D | null>(null);
   const [hoverPoint, setHoverPoint] = useState<Point2D | null>(null);
 
-  // Build soft glow sprites once
+  // Build continuous 64-step Fibonacci glow sprite palette once
   useEffect(() => {
-    const palette: [number, number, number][] = [
-      [148, 130, 255], // cool violet (low variety)
-      [115, 195, 245], // slate cyan (medium variety)
-      [252, 225, 165], // soft warm gold (high variety)
-      [255, 255, 255], // bright star highlight
-    ];
-    spritesRef.current = palette.map(([r, g, b]) => createGlowSprite(r, g, b, 32));
+    const list: HTMLCanvasElement[] = [];
+    for (let i = 0; i < FIB_PALETTE_STEPS; i++) {
+      const t = i / (FIB_PALETTE_STEPS - 1);
+      const [r, g, b] = entropyToStarRgb(t);
+      list.push(createGlowSprite(r, g, b, 32));
+    }
+    spritesRef.current = list;
+    whiteSpriteRef.current = createGlowSprite(255, 255, 255, 32);
   }, []);
 
   // Track container resize
@@ -134,24 +155,16 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  // Convert between normalized sky (0..1, y=0 bottom) and screen pixels
-  const getViewportSquare = (w: number, h: number) => {
-    const padX = showAxes ? 48 : 16;
-    const padY = showAxes ? 42 : 16;
-    const sq = Math.max(120, Math.min(w - padX * 2, h - padY * 2));
-    const left = (w - sq) * 0.5;
-    const top = (h - sq) * 0.5;
+  // Full-bleed viewport: use the entire screen so dots cover edge-to-edge
+  const getViewportScale = () => {
+    const sq = Math.max(size.width, size.height);
+    const left = (size.width - sq) * 0.5;
+    const top = (size.height - sq) * 0.5;
     return { left, top, sq };
   };
 
-  // Compute current camera center in full-sky normalized coordinates (only used for overview overlays)
   const getCameraView = () => {
-    const { left, top, sq } = getViewportSquare(size.width, size.height);
-    const cellScale =
-      camera.prefixPath.length === 0 && camera.localZoom < 1
-        ? 1 / MACRO_GRID
-        : 1 / MACRO_GRID;
-    // Scale factor relative to the full 0..1 sky square
+    const { left, top, sq } = getViewportScale();
     const zoomFactor =
       camera.prefixPath.length === 0
         ? Math.max(1, camera.localZoom * MACRO_GRID)
@@ -170,34 +183,36 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       cv = (rowFromBottom + cv) / FRACTAL_ROWS;
     }
 
-    const centerX = camera.prefixPath.length === 0 && camera.localZoom <= 0.08
-      ? 0.5
-      : (camera.macroX + cu) * cellScale;
-    const centerY = camera.prefixPath.length === 0 && camera.localZoom <= 0.08
-      ? 0.5
-      : (camera.macroY + cv) * cellScale;
+    const centerX =
+      camera.prefixPath.length === 0 && camera.localZoom <= 0.08
+        ? 0.5
+        : (camera.macroX + cu) / MACRO_GRID;
+    const centerY =
+      camera.prefixPath.length === 0 && camera.localZoom <= 0.08
+        ? 0.5
+        : (camera.macroY + cv) / MACRO_GRID;
 
     return { left, top, sq, zoomFactor, centerX, centerY };
   };
 
   const skyToScreen = (sx: number, sy: number) => {
-    const { left, top, sq, zoomFactor, centerX, centerY } = getCameraView();
-    const px = left + sq * 0.5 + (sx - centerX) * sq * zoomFactor;
-    const py = top + sq * 0.5 - (sy - centerY) * sq * zoomFactor;
+    const { zoomFactor, centerX, centerY, sq } = getCameraView();
+    const px = size.width * 0.5 + (sx - centerX) * sq * zoomFactor;
+    const py = size.height * 0.5 - (sy - centerY) * sq * zoomFactor;
     return { x: px, y: py };
   };
 
   const screenToSky = (px: number, py: number): Point2D => {
-    const { left, top, sq, zoomFactor, centerX, centerY } = getCameraView();
-    const sx = centerX + (px - (left + sq * 0.5)) / (sq * zoomFactor);
-    const sy = centerY - (py - (top + sq * 0.5)) / (sq * zoomFactor);
+    const { zoomFactor, centerX, centerY, sq } = getCameraView();
+    const sx = centerX + (px - size.width * 0.5) / (sq * zoomFactor);
+    const sy = centerY - (py - size.height * 0.5) / (sq * zoomFactor);
     return {
       x: Math.max(0.0001, Math.min(0.9999, sx)),
       y: Math.max(0.0001, Math.min(0.9999, sy)),
     };
   };
 
-  // Main render loop
+  // Main render loop (full-bleed organic starfield)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -209,47 +224,56 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     canvas.height = Math.floor(size.height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Clear deep space
+    // Deep dark sky background
     ctx.fillStyle = '#04070f';
     ctx.fillRect(0, 0, size.width, size.height);
 
-    const { left, top, sq, zoomFactor, centerX, centerY } = getCameraView();
+    const { sq, zoomFactor, centerX, centerY } = getCameraView();
     const sprites = spritesRef.current;
-    const hasSprites = sprites.length === 4;
+    const hasSprites = sprites.length === FIB_PALETTE_STEPS;
 
-    // Subtle radial depth glow in the sky viewport
+    // Subtle deep-space ambient gradient across full screen
     const bgGrad = ctx.createRadialGradient(
       size.width * 0.5,
-      size.height * 0.5,
-      sq * 0.05,
+      size.height * 0.48,
+      20,
       size.width * 0.5,
       size.height * 0.5,
-      sq * 0.78
+      Math.max(size.width, size.height) * 0.72
     );
-    bgGrad.addColorStop(0, 'rgba(18, 28, 56, 0.28)');
+    bgGrad.addColorStop(0, 'rgba(20, 32, 68, 0.28)');
+    bgGrad.addColorStop(0.55, 'rgba(8, 14, 30, 0.14)');
     bgGrad.addColorStop(1, 'rgba(4, 7, 15, 0)');
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, size.width, size.height);
 
-    // Clip to the sky square
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(left, top, sq, sq);
-    ctx.clip();
+    // Ambient distant dust stars so the entire screen feels richly filled
+    if (hasSprites) {
+      const dustCount = Math.min(260, Math.floor((size.width * size.height) / 3600));
+      for (let i = 0; i < dustCount; i++) {
+        const fx = ((i * 0.61803398875) % 1);
+        const fy = ((i * 0.38196601125 + Math.sin(i * 1.7) * 0.17 + 1) % 1);
+        const px = fx * size.width;
+        const py = fy * size.height;
+        const spriteIdx = Math.floor(((i * 0.61803398875 * 7) % 1) * FIB_PALETTE_STEPS);
+        const d = 3 + (i % 5) * 1.4;
+        ctx.globalAlpha = 0.08 + (i % 4) * 0.03;
+        ctx.drawImage(sprites[spriteIdx], px - d * 0.5, py - d * 0.5, d, d);
+      }
+      ctx.globalAlpha = 1;
+    }
 
-    // 1. Macro-grid subtle hairlines (no zone labels or banners!)
-    if (zoomFactor < 12) {
-      const lineAlpha = Math.max(0.03, Math.min(0.11, 0.14 / Math.sqrt(zoomFactor)));
-      ctx.strokeStyle = `rgba(148, 163, 184, ${lineAlpha})`;
+    // Ultra-subtle macro grid hairlines (no zone labels or banners)
+    if (zoomFactor < 10 && showAxes) {
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.04)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let i = 0; i <= MACRO_GRID; i++) {
+      for (let i = 1; i < MACRO_GRID; i++) {
         const s = i / MACRO_GRID;
         const p1 = skyToScreen(s, 0);
         const p2 = skyToScreen(s, 1);
         ctx.moveTo(p1.x, p1.y);
         ctx.lineTo(p2.x, p2.y);
-
         const q1 = skyToScreen(0, s);
         const q2 = skyToScreen(1, s);
         ctx.moveTo(q1.x, q1.y);
@@ -258,67 +282,72 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       ctx.stroke();
     }
 
-    // 2. Layered fractal star field (exact O(1) feasibility pruning per macro-cell)
-    const minVisibleSkyX = Math.max(0, centerX - 0.5 / zoomFactor);
-    const maxVisibleSkyX = Math.min(1, centerX + 0.5 / zoomFactor);
-    const minVisibleSkyY = Math.max(0, centerY - 0.5 / zoomFactor);
-    const maxVisibleSkyY = Math.min(1, centerY + 0.5 / zoomFactor);
+    const halfSpanX = (size.width * 0.55) / (sq * zoomFactor);
+    const halfSpanY = (size.height * 0.55) / (sq * zoomFactor);
+    const minBx = Math.max(0, Math.floor((centerX - halfSpanX) * MACRO_GRID));
+    const maxBx = Math.min(MACRO_GRID - 1, Math.floor((centerX + halfSpanX) * MACRO_GRID));
+    const minBy = Math.max(0, Math.floor((centerY - halfSpanY) * MACRO_GRID));
+    const maxBy = Math.min(MACRO_GRID - 1, Math.floor((centerY + halfSpanY) * MACRO_GRID));
 
-    const startBx = Math.max(0, Math.floor(minVisibleSkyX * MACRO_GRID));
-    const endBx = Math.min(MACRO_GRID - 1, Math.floor(maxVisibleSkyX * MACRO_GRID));
-    const startBy = Math.max(0, Math.floor(minVisibleSkyY * MACRO_GRID));
-    const endBy = Math.min(MACRO_GRID - 1, Math.floor(maxVisibleSkyY * MACRO_GRID));
-
-    const drawMacroBackgroundStars = () => {
-      for (let bx = startBx; bx <= endBx; bx++) {
-        for (let by = startBy; by <= endBy; by++) {
-          const cellScreenW = (sq * zoomFactor) / MACRO_GRID;
-          // Draw the 20 first-level tiles inside each visible macro cell
+    const drawMacroStarfield = () => {
+      const cellScreenW = (sq * zoomFactor) / MACRO_GRID;
+      for (let bx = minBx; bx <= maxBx; bx++) {
+        for (let by = minBy; by <= maxBy; by++) {
           const cellOriginX = bx / MACRO_GRID;
           const cellOriginY = by / MACRO_GRID;
 
           for (let t = 0; t < 20; t++) {
             const aa = TILE_AA[t];
-            const feasible = isPrefixFeasible(
-              camera.floor,
-              bx,
-              by,
-              1,
-              KYTE_DOOLITTLE[aa],
-              SIDECHAIN_CHARGE_74[aa]
-            );
+            if (
+              !isPrefixFeasible(
+                camera.floor,
+                bx,
+                by,
+                1,
+                KYTE_DOOLITTLE[aa],
+                SIDECHAIN_CHARGE_74[aa]
+              )
+            ) {
+              continue;
+            }
             const col = t % FRACTAL_COLS;
             const row = Math.floor(t / FRACTAL_COLS);
             const rowFromBottom = FRACTAL_ROWS - 1 - row;
+            const jitter = organicOffset(bx * 101 + by * 37 + t * 17);
 
-            const tx = cellOriginX + (col + 0.5) / (FRACTAL_COLS * MACRO_GRID);
-            const ty = cellOriginY + (rowFromBottom + 0.5) / (FRACTAL_ROWS * MACRO_GRID);
+            const tx =
+              cellOriginX + (col + 0.5 + jitter.dx) / (FRACTAL_COLS * MACRO_GRID);
+            const ty =
+              cellOriginY + (rowFromBottom + 0.5 + jitter.dy) / (FRACTAL_ROWS * MACRO_GRID);
             const sp = skyToScreen(tx, ty);
-
-            if (!feasible) continue;
-
-            // Deterministic pseudo-entropy from cell + tile
-            const ent = ((bx * 31 + by * 17 + t * 13) % 100) / 100;
-            const spriteIdx = ent < 0.33 ? 0 : ent < 0.66 ? 1 : 2;
-            const dotSize = Math.max(3, Math.min(18, cellScreenW * 0.19));
-
-            if (hasSprites) {
-              ctx.globalAlpha = zoomFactor > 2 ? 0.32 : 0.42;
-              ctx.drawImage(sprites[spriteIdx], sp.x - dotSize * 0.5, sp.y - dotSize * 0.5, dotSize, dotSize);
-            } else {
-              const [r, g, b] = entropyToStarRgb(ent);
-              ctx.fillStyle = `rgba(${r},${g},${b},0.4)`;
-              ctx.beginPath();
-              ctx.arc(sp.x, sp.y, dotSize * 0.25, 0, Math.PI * 2);
-              ctx.fill();
+            if (sp.x < -30 || sp.x > size.width + 30 || sp.y < -30 || sp.y > size.height + 30) {
+              continue;
             }
 
-            // When zoomed in closer, render softly blurred deeper sub-tiles
-            if (cellScreenW > 95) {
-              const sumKD1 = KYTE_DOOLITTLE[aa];
-              const sumQ1 = SIDECHAIN_CHARGE_74[aa];
-              const subW = cellScreenW / FRACTAL_COLS;
-              for (let t2 = 0; t2 < 20; t2++) {
+            // Continuous Fibonacci hue index based on cell + tile position
+            const ent = ((bx * 0.61803398875 + by * 0.38196601125 + t * 0.047) % 1);
+            const spriteIdx = Math.min(
+              FIB_PALETTE_STEPS - 1,
+              Math.floor(ent * FIB_PALETTE_STEPS)
+            );
+            const dotSize = Math.max(4, Math.min(20, cellScreenW * 0.18));
+
+            if (hasSprites) {
+              ctx.globalAlpha = 0.42 + (t % 3) * 0.1;
+              ctx.drawImage(
+                sprites[spriteIdx],
+                sp.x - dotSize * 0.5,
+                sp.y - dotSize * 0.5,
+                dotSize,
+                dotSize
+              );
+            }
+
+            // Deeper softly blurred layer when zoomed in
+            if (cellScreenW > 85) {
+              const sKD1 = KYTE_DOOLITTLE[aa];
+              const sQ1 = SIDECHAIN_CHARGE_74[aa];
+              for (let t2 = 0; t2 < 20; t2 += 2) {
                 const aa2 = TILE_AA[t2];
                 if (
                   !isPrefixFeasible(
@@ -326,27 +355,27 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
                     bx,
                     by,
                     2,
-                    sumKD1 + KYTE_DOOLITTLE[aa2],
-                    sumQ1 + SIDECHAIN_CHARGE_74[aa2]
+                    sKD1 + KYTE_DOOLITTLE[aa2],
+                    sQ1 + SIDECHAIN_CHARGE_74[aa2]
                   )
                 ) {
                   continue;
                 }
+                const j2 = organicOffset(bx * 211 + by * 89 + t * 31 + t2 * 7);
                 const c2 = t2 % FRACTAL_COLS;
-                const r2 = Math.floor(t2 / FRACTAL_COLS);
-                const rb2 = FRACTAL_ROWS - 1 - r2;
+                const rb2 = FRACTAL_ROWS - 1 - Math.floor(t2 / FRACTAL_COLS);
                 const tx2 =
                   cellOriginX +
-                  (col + (c2 + 0.5) / FRACTAL_COLS) / (FRACTAL_COLS * MACRO_GRID);
+                  (col + (c2 + 0.5 + j2.dx) / FRACTAL_COLS) / (FRACTAL_COLS * MACRO_GRID);
                 const ty2 =
                   cellOriginY +
-                  (rowFromBottom + (rb2 + 0.5) / FRACTAL_ROWS) / (FRACTAL_ROWS * MACRO_GRID);
+                  (rowFromBottom + (rb2 + 0.5 + j2.dy) / FRACTAL_ROWS) / (FRACTAL_ROWS * MACRO_GRID);
                 const sp2 = skyToScreen(tx2, ty2);
-                const s2 = Math.max(2, Math.min(14, subW * 0.24));
+                const s2 = Math.max(3, Math.min(13, (cellScreenW / FRACTAL_COLS) * 0.25));
+                const si2 = (spriteIdx + t2 * 3) % FIB_PALETTE_STEPS;
                 if (hasSprites) {
                   ctx.globalAlpha = 0.22;
-                  const si = (spriteIdx + (t2 % 3)) % 3;
-                  ctx.drawImage(sprites[si], sp2.x - s2 * 0.5, sp2.y - s2 * 0.5, s2, s2);
+                  ctx.drawImage(sprites[si2], sp2.x - s2 * 0.5, sp2.y - s2 * 0.5, s2, s2);
                 }
               }
             }
@@ -357,17 +386,11 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     };
 
     const drawDeepAnchorFractal = () => {
-      // Razor-sharp arbitrary-depth recursive rendering relative to the current camera prefixPath
       const { sumKD, sumQ } = sumPrefixStats(camera.prefixPath);
       const depthNow = camera.prefixPath.length;
-      const cellPx = sq * camera.localZoom;
-      const ox = left + sq * 0.5 - camera.localU * cellPx;
-      const oy = top + sq * 0.5 - (1 - camera.localV) * cellPx;
-
-      // Subtle border of current tile
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(ox, oy, cellPx, cellPx);
+      const cellPx = Math.min(size.width, size.height) * camera.localZoom;
+      const ox = size.width * 0.5 - camera.localU * cellPx;
+      const oy = size.height * 0.5 - (1 - camera.localV) * cellPx;
 
       for (let t = 0; t < 20; t++) {
         const aa = TILE_AA[t];
@@ -379,39 +402,34 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
           sumKD + KYTE_DOOLITTLE[aa],
           sumQ + SIDECHAIN_CHARGE_74[aa]
         );
+        if (!feasible) continue;
+
         const col = t % FRACTAL_COLS;
         const row = Math.floor(t / FRACTAL_COLS);
         const tw = cellPx / FRACTAL_COLS;
         const th = cellPx / FRACTAL_ROWS;
-        const tx = ox + col * tw;
-        const ty = oy + row * th;
+        const jitter = organicOffset(depthNow * 53 + t * 23);
+        const cx = ox + (col + 0.5 + jitter.dx * 0.45) * tw;
+        const cy = oy + (row + 0.5 + jitter.dy * 0.45) * th;
 
-        ctx.strokeStyle = feasible
-          ? 'rgba(148, 163, 184, 0.10)'
-          : 'rgba(15, 23, 42, 0.35)';
-        ctx.strokeRect(tx, ty, tw, th);
+        const ent = ((depthNow * 0.61803398875 + t * 0.05) % 1);
+        const si = Math.floor(ent * FIB_PALETTE_STEPS);
+        const dot = Math.max(5, Math.min(30, Math.min(tw, th) * 0.28));
 
-        if (!feasible) continue;
-
-        // Crisp near-layer star dot
-        const ent = ((depthNow * 19 + t * 37) % 100) / 100;
-        const si = ent < 0.33 ? 0 : ent < 0.66 ? 1 : 2;
-        const dot = Math.max(4, Math.min(26, Math.min(tw, th) * 0.28));
         if (hasSprites) {
-          ctx.globalAlpha = 0.55;
-          ctx.drawImage(sprites[si], tx + tw * 0.5 - dot * 0.5, ty + th * 0.5 - dot * 0.5, dot, dot);
+          ctx.globalAlpha = 0.65;
+          ctx.drawImage(sprites[si], cx - dot * 0.5, cy - dot * 0.5, dot, dot);
         }
 
-        // Faint letter label inside larger tiles when deeply zoomed
-        if (tw > 46 && th > 46) {
-          ctx.globalAlpha = 0.38;
-          ctx.fillStyle = '#bae6fd';
+        if (tw > 48 && th > 48) {
+          ctx.globalAlpha = 0.45;
+          ctx.fillStyle = '#e0f2fe';
           ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
-          ctx.fillText(aa, tx + 6, ty + 15);
+          ctx.fillText(aa, cx - 4, cy + 4);
         }
 
-        // Softly blurred deeper layer (depth + 2)
-        if (tw > 60 && depthNow + 2 <= camera.floor) {
+        // Deeper blurred stars
+        if (tw > 55 && depthNow + 2 <= camera.floor) {
           const sKD2 = sumKD + KYTE_DOOLITTLE[aa];
           const sQ2 = sumQ + SIDECHAIN_CHARGE_74[aa];
           for (let t2 = 0; t2 < 20; t2++) {
@@ -428,14 +446,16 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
             ) {
               continue;
             }
+            const j2 = organicOffset(depthNow * 97 + t * 41 + t2 * 11);
             const c2 = t2 % FRACTAL_COLS;
             const r2 = Math.floor(t2 / FRACTAL_COLS);
-            const px2 = tx + (c2 + 0.5) * (tw / FRACTAL_COLS);
-            const py2 = ty + (r2 + 0.5) * (th / FRACTAL_ROWS);
-            const d2 = Math.max(2, Math.min(12, (tw / FRACTAL_COLS) * 0.35));
+            const px2 = ox + col * tw + (c2 + 0.5 + j2.dx * 0.5) * (tw / FRACTAL_COLS);
+            const py2 = oy + row * th + (r2 + 0.5 + j2.dy * 0.5) * (th / FRACTAL_ROWS);
+            const d2 = Math.max(3, Math.min(14, (tw / FRACTAL_COLS) * 0.36));
+            const si2 = (si + t2 * 3) % FIB_PALETTE_STEPS;
             if (hasSprites) {
-              ctx.globalAlpha = 0.2;
-              ctx.drawImage(sprites[(si + t2) % 3], px2 - d2 * 0.5, py2 - d2 * 0.5, d2, d2);
+              ctx.globalAlpha = 0.24;
+              ctx.drawImage(sprites[si2], px2 - d2 * 0.5, py2 - d2 * 0.5, d2, d2);
             }
           }
         }
@@ -444,12 +464,12 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     };
 
     if (camera.prefixPath.length === 0) {
-      drawMacroBackgroundStars();
+      drawMacroStarfield();
     } else {
       drawDeepAnchorFractal();
     }
 
-    // 3. Draw Active Constellations
+    // Active Constellations
     constellations.forEach((cst) => {
       if (!cst.visible) return;
       const filtered = projectAcrossFloors
@@ -459,7 +479,6 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
 
       const ordered = orderConstellationMembers(filtered);
 
-      // Glowing connecting line
       if (ordered.length >= 2) {
         ctx.save();
         ctx.strokeStyle = cst.color;
@@ -477,13 +496,12 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         ctx.restore();
       }
 
-      // Bright star nodes
       ordered.forEach((m) => {
         const p = skyToScreen(m.skyX, m.skyY);
         const haloSize = m.xrayPdbId ? 24 : 18;
-        if (hasSprites) {
+        if (whiteSpriteRef.current) {
           ctx.globalAlpha = 0.85;
-          ctx.drawImage(sprites[3], p.x - haloSize * 0.5, p.y - haloSize * 0.5, haloSize, haloSize);
+          ctx.drawImage(whiteSpriteRef.current, p.x - haloSize * 0.5, p.y - haloSize * 0.5, haloSize, haloSize);
         }
         ctx.globalAlpha = 1;
         ctx.fillStyle = cst.color;
@@ -496,7 +514,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       });
     });
 
-    // 4. Draw Painted Line & Checkpoints
+    // Painted Line & Checkpoints
     if (paintedLine && paintedLine.checkpoints.length > 0) {
       ctx.save();
       ctx.strokeStyle = paintedLine.color;
@@ -525,7 +543,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       });
     }
 
-    // 5. Preview stroke while painting
+    // Preview stroke
     if (previewStroke.length >= 2) {
       ctx.save();
       ctx.strokeStyle = '#f472b6';
@@ -541,7 +559,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       ctx.restore();
     }
 
-    // 6. Marked Room pins
+    // Marked Rooms
     markedRooms.forEach((mr) => {
       const p = skyToScreen(mr.skyX, mr.skyY);
       ctx.save();
@@ -557,7 +575,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       ctx.restore();
     });
 
-    // 7. Selected room reticle
+    // Selected room reticle
     if (selectedSkyPoint) {
       const p = skyToScreen(selectedSkyPoint.x, selectedSkyPoint.y);
       ctx.save();
@@ -566,66 +584,26 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       ctx.beginPath();
       ctx.arc(p.x, p.y, 10, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(p.x - 14, p.y);
-      ctx.lineTo(p.x - 6, p.y);
-      ctx.moveTo(p.x + 6, p.y);
-      ctx.lineTo(p.x + 14, p.y);
-      ctx.moveTo(p.x, p.y - 14);
-      ctx.lineTo(p.x, p.y - 6);
-      ctx.moveTo(p.x, p.y + 6);
-      ctx.lineTo(p.x, p.y + 14);
-      ctx.stroke();
       ctx.restore();
     }
 
-    ctx.restore(); // end clip
-
-    // 8. Quiet outer-edge axis ticks (toggleable)
+    // Quiet outer-edge axis ticks (floating minimally at screen edges)
     if (showAxes) {
       ctx.save();
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.52)';
       ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.lineWidth = 1;
-
-      // Subtle border frame
-      ctx.strokeRect(left, top, sq, sq);
-
-      // X-axis ticks (Water-Affinity: -4.5 to +4.5)
       ctx.textAlign = 'center';
-      for (const kd of [-4.5, -2.25, 0, 2.25, 4.5]) {
-        const s = (kd - KD_MIN_RANGE) / (KD_MAX_RANGE - KD_MIN_RANGE);
-        const x = left + s * sq;
-        ctx.beginPath();
-        ctx.moveTo(x, top + sq);
-        ctx.lineTo(x, top + sq + 5);
-        ctx.stroke();
-        ctx.fillText(kd > 0 ? `+${kd}` : `${kd}`, x, top + sq + 16);
-      }
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
-      ctx.fillText('Water-Affinity (water-loving ← → water-repelling)', left + sq * 0.5, top + sq + 31);
-
-      // Y-axis ticks (Electrical Charge: -1.0 to +1.0)
-      ctx.textAlign = 'right';
-      for (const q of [-1.0, -0.5, 0, 0.5, 1.0]) {
-        const s = (q - Q_MIN_RANGE) / (Q_MAX_RANGE - Q_MIN_RANGE);
-        const y = top + (1 - s) * sq;
-        ctx.beginPath();
-        ctx.moveTo(left - 5, y);
-        ctx.lineTo(left, y);
-        ctx.stroke();
-        ctx.fillText(q > 0 ? `+${q.toFixed(1)}` : q.toFixed(1), left - 8, y + 3);
-      }
-
+      ctx.fillText(
+        'Water-Affinity (water-loving ← → water-repelling)',
+        size.width * 0.5,
+        size.height - 10
+      );
       ctx.save();
-      ctx.translate(left - 34, top + sq * 0.5);
+      ctx.translate(14, size.height * 0.5);
       ctx.rotate(-Math.PI / 2);
       ctx.textAlign = 'center';
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
       ctx.fillText('Electrical Charge', 0, 0);
       ctx.restore();
-
       ctx.restore();
     }
   }, [
@@ -640,37 +618,73 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     selectedSkyPoint,
   ]);
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const zoomStep = e.deltaY < 0 ? 1.28 : 1 / 1.28;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-
-    if (camera.prefixPath.length === 0 && camera.localZoom < 0.85 && zoomStep > 1) {
-      // Smoothly zoom toward hovered macro cell
-      const skyPt = screenToSky(mx, my);
+  const applySmoothZoom = (factor: number, focalX?: number, focalY?: number) => {
+    const cam = cameraRef.current;
+    if (cam.prefixPath.length === 0 && cam.localZoom < 0.85 && factor > 1 && focalX !== undefined && focalY !== undefined) {
+      const skyPt = screenToSky(focalX, focalY);
       const bx = Math.max(0, Math.min(MACRO_GRID - 1, Math.floor(skyPt.x * MACRO_GRID)));
       const by = Math.max(0, Math.min(MACRO_GRID - 1, Math.floor(skyPt.y * MACRO_GRID)));
-      const next = normalizeCameraAnchor({
-        ...camera,
-        macroX: bx,
-        macroY: by,
-        localU: skyPt.x * MACRO_GRID - bx,
-        localV: skyPt.y * MACRO_GRID - by,
-        localZoom: camera.localZoom * zoomStep,
-      });
-      onCameraChange(next);
+      onCameraChange(
+        normalizeCameraAnchor({
+          ...cam,
+          macroX: bx,
+          macroY: by,
+          localU: skyPt.x * MACRO_GRID - bx,
+          localV: skyPt.y * MACRO_GRID - by,
+          localZoom: cam.localZoom * factor,
+        })
+      );
     } else {
-      const next = normalizeCameraAnchor({
-        ...camera,
-        localZoom: camera.localZoom * zoomStep,
-      });
-      onCameraChange(next);
+      onCameraChange(
+        normalizeCameraAnchor({
+          ...cam,
+          localZoom: cam.localZoom * factor,
+        })
+      );
     }
   };
 
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    // Smooth exponential wheel zoom
+    const factor = Math.exp(-e.deltaY * 0.0018);
+    const rect = e.currentTarget.getBoundingClientRect();
+    applySmoothZoom(factor, e.clientX - rect.left, e.clientY - rect.top);
+  };
+
+  // Mobile two-finger pinch-to-zoom
+  const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchRef.current = { active: true, lastDist: Math.hypot(dx, dy) };
+      dragRef.current.active = false;
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (e.touches.length === 2 && pinchRef.current.active) {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (pinchRef.current.lastDist > 0) {
+        const factor = Math.pow(dist / pinchRef.current.lastDist, 1.15);
+        const rect = e.currentTarget.getBoundingClientRect();
+        const midX = (e.touches[0].clientX + e.touches[1].clientX) * 0.5 - rect.left;
+        const midY = (e.touches[0].clientY + e.touches[1].clientY) * 0.5 - rect.top;
+        applySmoothZoom(factor, midX, midY);
+      }
+      pinchRef.current.lastDist = dist;
+    }
+  };
+
+  const handleTouchEnd = () => {
+    pinchRef.current.active = false;
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (pinchRef.current.active) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
@@ -714,6 +728,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (pinchRef.current.active) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
@@ -740,7 +755,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       dragRef.current.stroke.push(skyPt);
       setPreviewStroke([...dragRef.current.stroke]);
     } else if (tool === 'inspect') {
-      const { sq } = getViewportSquare(size.width, size.height);
+      const { sq } = getViewportScale();
       const cellPx = sq * camera.localZoom;
       const du = -dx / cellPx;
       const dv = dy / cellPx;
@@ -798,7 +813,6 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
 
-      // Hit-test visible constellation stars first
       for (const cst of constellations) {
         if (!cst.visible) continue;
         const members = projectAcrossFloors
@@ -806,23 +820,21 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
           : cst.members.filter((m) => m.length === camera.floor);
         for (const m of members) {
           const sp = skyToScreen(m.skyX, m.skyY);
-          if (Math.hypot(mx - sp.x, my - sp.y) <= 10) {
+          if (Math.hypot(mx - sp.x, my - sp.y) <= 12) {
             onSelectConstellationMember(m, cst);
             return;
           }
         }
       }
 
-      // Hit-test marked rooms
       for (const mr of markedRooms) {
         const sp = skyToScreen(mr.skyX, mr.skyY);
-        if (Math.hypot(mx - sp.x, my - sp.y) <= 10) {
+        if (Math.hypot(mx - sp.x, my - sp.y) <= 12) {
           onSelectMarkedRoom(mr);
           return;
         }
       }
 
-      // Otherwise resolve locked fractal room at clicked sky point
       const skyPt = screenToSky(mx, my);
       const clickDepth = Math.min(camera.floor, Math.max(4, camera.prefixPath.length + 2));
       onSelectRoomPoint(skyPt.x, skyPt.y, clickDepth);
@@ -840,6 +852,9 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         ref={canvasRef}
         className={`block h-full w-full touch-none ${cursorClass}`}
         onWheel={handleWheel}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
@@ -849,7 +864,6 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         }}
       />
 
-      {/* Tiny quiet coordinate readout in bottom-right corner */}
       {hoverPoint && (
         <div className="pointer-events-none absolute bottom-2 right-3 rounded bg-[#070c18]/75 px-2 py-0.5 font-mono text-[10px] text-slate-400 backdrop-blur-sm">
           W {(KD_MIN_RANGE + hoverPoint.x * (KD_MAX_RANGE - KD_MIN_RANGE)).toFixed(2)} • Q{' '}

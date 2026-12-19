@@ -211,22 +211,40 @@ export function describeProteinPhysics(kd: number, charge: number, entropy: numb
   return `A ${waterWord} chain that is ${chargeWord} at neutral pH, with ${varietyWord}.`;
 }
 
-/** Map normalized entropy (0..1) to a subtle star RGB color */
+const GOLDEN_RATIO = (1 + Math.sqrt(5)) / 2;
+
+/** Convert HSL (h in 0..360, s in 0..1, l in 0..1) to RGB (0..255) */
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  const hh = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((hh / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (hh < 60) { r = c; g = x; }
+  else if (hh < 120) { r = x; g = c; }
+  else if (hh < 180) { g = c; b = x; }
+  else if (hh < 240) { g = x; b = c; }
+  else if (hh < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [
+    Math.round((r + m) * 255),
+    Math.round((g + m) * 255),
+    Math.round((b + m) * 255),
+  ];
+}
+
+/**
+ * Continuous Fibonacci-series / golden-angle star color palette.
+ * Maps normalized entropy (0..1) smoothly across deep-space hues using
+ * the golden ratio φ so neighboring stars flow continuously rather than
+ * jumping between discrete buckets.
+ */
 export function entropyToStarRgb(entropy: number): [number, number, number] {
   const t = Math.max(0, Math.min(1, entropy));
-  if (t < 0.5) {
-    // Cool violet/indigo (repetitive) -> slate/cyan
-    const u = t * 2;
-    const r = Math.round(145 + (115 - 145) * u);
-    const g = Math.round(125 + (195 - 125) * u);
-    const b = Math.round(255 + (245 - 255) * u);
-    return [r, g, b];
-  } else {
-    // Slate/cyan -> warm soft gold (diverse)
-    const u = (t - 0.5) * 2;
-    const r = Math.round(115 + (252 - 115) * u);
-    const g = Math.round(195 + (225 - 195) * u);
-    const b = Math.round(245 + (165 - 245) * u);
-    return [r, g, b];
-  }
+  // Fibonacci-spaced anchor progression through violet (255°) → blue (215°) → cyan (185°) → amber/gold (45°)
+  const fibPhase = (t * GOLDEN_RATIO) % 1;
+  const hue = (265 - t * 215 + Math.sin(fibPhase * Math.PI * 2) * 14 + 360) % 360;
+  const sat = 0.62 + 0.22 * Math.sin(t * Math.PI);
+  const light = 0.68 + 0.14 * t;
+  return hslToRgb(hue, sat, light);
 }
