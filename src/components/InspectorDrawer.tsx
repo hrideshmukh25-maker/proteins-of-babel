@@ -75,7 +75,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     spin: (b: boolean) => void;
     zoomTo: () => void;
     render: () => void;
-    addSurface?: (...args: unknown[]) => void;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    addSurface?: (stype: any, style?: any) => any;
     removeAllSurfaces?: () => void;
   } | null>(null);
   const [spinning, setSpinning] = useState(true);
@@ -178,7 +179,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
       charge: room.charge,
       skyX: room.skyX,
       skyY: room.skyY,
-      status: room.pdbId || (rcsbResult?.hits.length ?? 0) > 0 ? 'real' : room.status,
+      status:
+        room.pdbId || (rcsbResult?.hits.length ?? 0) > 0
+          ? 'real'
+          : room.status === 'checking'
+            ? 'unknown'
+            : room.status,
       uniprotId: room.uniprotId,
       pdbId: selectedPdbId ?? room.pdbId,
       alphaFoldQueued: afQueued,
